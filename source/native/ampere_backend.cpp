@@ -1,6 +1,9 @@
 #include "ampere_backend.h"
+#include "scene_feed/opti_ngx.h"
+#include "game_inputs/game_inputs.h"
 #include "fault_capture.h"
 #include "ngx_runtime_dispatch.h"
+#include "process_exit.h"
 #include "gpu_dispatch.h"
 #include "ampere_patterns.h"
 #include "ampere_provider_arch.h"
@@ -9,9 +12,12 @@
 #include "ampere_policy.h"
 #include "ampere_startup_requirements.h"
 #include "ampere_flip_metering.h"
+#include "ampere_presentation.h"
+#include "overlay_device_identity.h"
 #include "ampere_vulkan_output.h"
 #include "dlssg_provider_policy.h"
 #include "dlssg_provider_selection.h"
+#include "ngx_capability_policy.h"
 #include "dlssg_preset.h"
 #include "dlss_sr.h"
 #include "dlss5.h"
@@ -19,7 +25,9 @@
 #include "dlss5_vulkan.h"
 #include "ngx_initialization.h"
 #include "fg_lifetime_tracker.h"
+#include "host_fg_features.h"
 #include "xess/vulkan/vk_host.h"
+#include "scene_feed/vulkan_game_inputs.h"
 #include "xess/d3d12_host.h"
 #include "xess/streamline_provider.h"
 #include "xess/streamline_provider_policy.h"
@@ -28,6 +36,7 @@
 #endif
 #include "protected_pointer.h"
 #include "third_party/minhook/src/hde/hde64.h"
+#include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi.h>
 #include <nvsdk_ngx.h>
@@ -129,6 +138,8 @@ std::atomic<uint32_t> gCertifiedMaximum{0};
 std::atomic<uint32_t> gRingMaximum{0};
 std::atomic<uint64_t> gRingWrapperGeneration{0};
 std::atomic<uint32_t> gStartupFailureMask{0};
+ampere_diagnostics::StartupObserver gStartupObserver;
+ampere_diagnostics::FirstCreateRefusal gFirstCreateRefusal;
 std::atomic<uintptr_t> gActiveWrapper{0};
 std::atomic<uint64_t> gActiveWrapperGeneration{0};
 std::atomic_flag gWrapperWriter = ATOMIC_FLAG_INIT;
@@ -143,6 +154,8 @@ std::atomic<uint32_t> gXefgRing{0};
 std::atomic<uint64_t> gCandidateProviderVersion{0};
 // Live preset switching: FG lifetime on the runtime route.
 fg_lifetime::Tracker<> gFgLifetime;
+// nvngxcap.1: the FG features made through OptiScaler's NGX exports, whichever generator serves them.
+host_fg_features::LiveSet<> gHostFgFeatures;
 // The runtime Vulkan entry the patcher's gate diverted on
 // this thread (DivertNativeVulkanCall). Its route thunk consumes it on entry;
 // the relay jumps there directly, with no other call in between.
@@ -600,6 +613,28 @@ thread_local ampere_wrapper::Capacity gCreatingCapacity{};
 thread_local ampere_policy::Feature* gCallingFeature = nullptr;
 thread_local unsigned gEvaluateDepth = 0, gReleaseDepth = 0;
 thread_local bool gProviderEvaluated = false;
+
+using ampere_diagnostics::CreateBlock;
+bool BlockCreate(GraphicsApi api, CreateBlock reason) noexcept
+{
+    if (reason == CreateBlock::eNone) return false;
+    const ampere_diagnostics::CreateRefusal event{reason, static_cast<uint32_t>(api), gStartupObserver.Read()};
+    if (gFirstCreateRefusal.Record(event))
+    {
+        wchar_t detail[256]{};
+        swprintf_s(detail, L"Ampere first Create refusal: failure=120 api=%hs reason=%hs startup=%hs mask=0x%02X",
+            event.ApiName(), BlockName(reason), StartupName(event.startup.state), event.startup.mask);
+        Report(detail);
+    }
+    Reject(120);
+    return true;
+}
+bool BlockCreate(GraphicsApi api, bool output, bool command) noexcept
+{
+    return BlockCreate(api, ampere_diagnostics::CheckCreate(output, command, gCreateDepth != 0, gEvaluateDepth != 0,
+        gReleaseDepth != 0, gCurrentCreateAttempt != SIZE_MAX, gStartupComplete.load(), gFatal.load()));
+}
+
 struct EvaluationInput
 {
     int count = 0, index = 0;
@@ -1018,6 +1053,29 @@ void RecordCertifiedRing(const Route& wrapper, uint32_t generated, uint32_t star
         static_cast<unsigned long long>(wrapper.generation));
     Report(message);
 }
+ampere_flip_metering::Feature PresentationKey(const ampere_policy::Feature& f) noexcept
+{
+    // This presentation observer sees D3D12 queues only.
+    if (f.api == static_cast<uint32_t>(GraphicsApi::eVulkan)) return {};
+    return {f.presentationDevice, f.wrapper, f.handle, f.owner, f.capacity.swapchain, f.luid,
+        f.wrapperGeneration, f.lifetime, f.generation, f.publication, f.createAttemptToken};
+}
+
+// Under gCalls at the same lifetime boundaries as the feature table.
+// An overlapping feature cannot borrow another feature's presenter.
+void RebindPresentation() noexcept
+{
+    const ampere_policy::Feature* live = nullptr;
+    for (const auto& route : gRoutes)
+        for (const auto& f : route.features)
+        {
+            if (!f.handle) continue;
+            if (live) { ampere_flip_metering::gPresentation.Bind({}); return; }
+            live = &f;
+        }
+    ampere_flip_metering::gPresentation.Bind(live ? PresentationKey(*live) : ampere_flip_metering::Feature{});
+}
+
 bool FeatureCapacityCurrent(const ampere_policy::Feature& feature) noexcept
 {
     auto* wrapper = ActiveWrapper();
@@ -1049,6 +1107,7 @@ void RefreshPresentationBuffers(const Route& route, ampere_policy::Feature& feat
     const uint32_t changed = ampere_wrapper::RefreshedBuffers(feature.capacity, current);
     if (!changed) return;
     feature.capacity = current;
+    RebindPresentation();
     const uint64_t refreshes = gBufferRefreshes.fetch_add(1, std::memory_order_relaxed) + 1;
     if (refreshes > 8) return;
     wchar_t detail[192]{};
@@ -1106,12 +1165,17 @@ bool NoteRepeatedOutput(ampere_policy::Feature& feature, const EvaluationInput& 
     const bool latch = feature.LatchRepeatedOutput();
     if (!latch)
     {
-        wchar_t detail[256]{};
+        // The proof that was missing: no presenter for this feature, or one whose queue or order did not match.
+        const auto proof = ampere_flip_metering::gPresentation.Read();
+        wchar_t detail[448]{};
         swprintf_s(detail, L"Ampere wrapper reused one output for generated frames 1..%d (count=%d frame=%llu "
-            L"api=%u flipMeteringObserved=%d); this interval is refused, the feature keeps its capacity (%u of %u)",
+            L"api=%u flipMeteringObserved=%d); this interval is refused, the feature keeps its capacity (%u of %u); "
+            L"presenter=%hs returned=%llu mismatches=%llu",
             input.index, input.count, static_cast<unsigned long long>(input.frame), feature.api,
             ampere_flip_metering::Observing() ? 1 : 0, feature.unmeteredRepeats,
-            ampere_policy::Feature::kUnmeteredRepeatAllowance);
+            ampere_policy::Feature::kUnmeteredRepeatAllowance,
+            ampere_flip_metering::BindingName(ampere_flip_metering::gPresentation.Bound()),
+            static_cast<unsigned long long>(proof.succeeded), static_cast<unsigned long long>(proof.mismatches));
         Report(detail);
     }
     return latch;
@@ -1549,21 +1613,21 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Create(ID3D12GraphicsCommandList*
         bool forwarded = false;
         ~Attempt() { if (!forwarded) gCreateBlockedBeforeProvider.fetch_add(1, std::memory_order_relaxed); }
     } attempt;
-    if (!output || !command || gCreateDepth || gEvaluateDepth || gReleaseDepth
-        || gCurrentCreateAttempt != SIZE_MAX
-        || !gStartupComplete.load() || gFatal.load()) { Reject(120); return kRejected; }
+    if (BlockCreate(GraphicsApi::eD3D12, output != nullptr, command != nullptr)) return kRejected;
     gCertifiedMaximum.store(0, std::memory_order_release);
     *output = nullptr;
     ID3D12Device* device = nullptr;
     if (FAILED(command->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device)
     { Reject(121); return kRejected; }
     const uintptr_t deviceIdentity = reinterpret_cast<uintptr_t>(device);
+    // #249: under ReShade the list answers with ReShade's device, while the presenter holds the one beneath it.
+    const uintptr_t presentationDevice = single_overlay::dx12::DeviceKey(device);
     const LUID luid = device->GetAdapterLuid();
     device->Release();
     uint64_t packed = 0; memcpy(&packed, &luid, sizeof(packed));
     if (!AdapterVerified() || packed != ampere_gpu::AdapterLuid()) { Reject(121); return kRejected; }
     CreateAttemptScope createAttempt(route);
-    if (!createAttempt) { Reject(120); return kRejected; }
+    if (!createAttempt) { BlockCreate(GraphicsApi::eD3D12, CreateBlock::eNoSlot); return kRejected; }
     if (route.beforeCreate) route.beforeCreate(command, static_cast<uintptr_t>(feature), parameters, output,
         0, 0, route.create, _ReturnAddress());
     // MultiFrameCount is an evaluation input in the target wrapper, not its
@@ -1607,6 +1671,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Create(ID3D12GraphicsCommandList*
         free->provider = provider ? reinterpret_cast<uintptr_t>(provider->module) : 0;
         free->providerGeneration = provider ? provider->generation : 0;
         free->device = deviceIdentity;
+        free->presentationDevice = presentationDevice;
         free->createdGeneratedFrames = capacity.maximumGeneratedFrames;
         free->wrapper = reinterpret_cast<uintptr_t>(wrapper->module);
         free->wrapperGeneration = wrapper->generation;
@@ -1624,6 +1689,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Create(ID3D12GraphicsCommandList*
             *output = nullptr;
             return kRejected;
         }
+        RebindPresentation();
         gCreatedFeatures.fetch_add(1);
         if (trackedRoute) gFgLifetime.Created(I, free->handle);
         // The owned legacy Create contract accepts only its sole value 1.
@@ -1679,6 +1745,7 @@ struct OptiScalerNgx
 {
     HMODULE module{};
     entry_detour::Handle create{}, evaluate{}, release{};
+    entry_detour::Handle vkCreate{}, vkCreate1{}, vkRelease{}; // nvngxcap.1, RTX 30/20 only
 };
 OptiScalerNgx gOptiScalerNgx{};
 std::atomic<bool> gOptiScalerNgxReported{false};
@@ -1720,6 +1787,21 @@ bool RuntimeDlss5Api(dlss5::Api& api) noexcept
     return false;
 }
 
+// nvngxcap.1: an FG feature leaves the set before OptiScaler releases it. NVIDIA's own feature ends inside that call,
+// and the outer handle must not outlive it in the set, or it would look like another generator's for a moment.
+struct HostFgRelease
+{
+    const uintptr_t handle;
+    const bool held;
+    explicit HostFgRelease(const NVSDK_NGX_Handle* value) noexcept
+        : handle(reinterpret_cast<uintptr_t>(value)), held(gHostFgFeatures.Remove(handle)) {}
+    NVSDK_NGX_Result Finish(NVSDK_NGX_Result result) const noexcept
+    {
+        if (held && result != NVSDK_NGX_Result_Success) gHostFgFeatures.Add(handle);
+        return result;
+    }
+};
+
 // The game's SR/RR Create into OptiScaler. OptiScaler may create its own upscaler inside; DLSS 5 belongs to the
 // game's handle instead.
 NVSDK_NGX_Result NVSDK_CONV OptiScalerCreate(ID3D12GraphicsCommandList* command, NVSDK_NGX_Feature feature,
@@ -1727,6 +1809,15 @@ NVSDK_NGX_Result NVSDK_CONV OptiScalerCreate(ID3D12GraphicsCommandList* command,
 {
     const auto original = OptiScalerOriginal<CreateFn>(gOptiScalerNgx.create);
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (scene_feed::opti_ngx::inside) {
+        OptiScalerDlss5Scope scope(true);
+        return original(command, feature, parameters, output);
+    }
+    if (feature == NVSDK_NGX_Feature_FrameGeneration) {
+        const auto created = original(command, feature, parameters, output);
+        gHostFgFeatures.Add(CreatedHandle(created, output));
+        return created;
+    }
     if (!dlss_sr::Handles(feature) || !OptiScalerNgxCurrent()) return original(command, feature, parameters, output);
     const auto keys = dlss5::ReadCreate(parameters);
     NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
@@ -1734,8 +1825,10 @@ NVSDK_NGX_Result NVSDK_CONV OptiScalerCreate(ID3D12GraphicsCommandList* command,
         OptiScalerDlss5Scope scope(true);
         result = original(command, feature, parameters, output);
     }
-    if (const auto handle = CreatedHandle(result, output))
+    if (const auto handle = CreatedHandle(result, output)) {
+        scene_feed::opti_ngx::NoteGameUpscale();
         dlss5::GameCreated(dlss5::kOptiScalerRoute, reinterpret_cast<const NVSDK_NGX_Handle*>(handle), keys);
+    }
     return result;
 }
 
@@ -1746,6 +1839,10 @@ NVSDK_NGX_Result NVSDK_CONV OptiScalerEvaluate(ID3D12GraphicsCommandList* comman
 {
     const auto original = OptiScalerOriginal<EvaluateFn>(gOptiScalerNgx.evaluate);
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (scene_feed::opti_ngx::inside) {
+        OptiScalerDlss5Scope scope(true);
+        return original(command, handle, parameters, callback);
+    }
     dlss5::Api api{};
     if (!handle || !dlss5::Owns(dlss5::kOptiScalerRoute, handle) || !RuntimeDlss5Api(api))
         return original(command, handle, parameters, callback);
@@ -1759,14 +1856,47 @@ NVSDK_NGX_Result NVSDK_CONV OptiScalerEvaluate(ID3D12GraphicsCommandList* comman
     return result;
 }
 
+// Every Release entry asks process_exit first, before any lock: a thread that ended with the process may hold one.
 NVSDK_NGX_Result NVSDK_CONV OptiScalerRelease(NVSDK_NGX_Handle* handle)
 {
+    if (process_exit::Underway()) return NVSDK_NGX_Result_Success;
     const auto original = OptiScalerOriginal<ReleaseFn>(gOptiScalerNgx.release);
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (scene_feed::opti_ngx::inside) return original(handle);
+    const HostFgRelease frameGeneration(handle);
     dlss5::BeforeRelease(dlss5::kOptiScalerRoute, handle);
     const auto result = original(handle);
     dlss5::AfterRelease(dlss5::kOptiScalerRoute, handle, result);
+    return frameGeneration.Finish(result);
+}
+
+// nvngxcap.1: OptiScaler's Vulkan exports, for the FG features they make. Every call continues unchanged.
+NVSDK_NGX_Result NVSDK_CONV OptiScalerVkCreate(void* commandBuffer, NVSDK_NGX_Feature feature,
+    const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** output)
+{
+    const auto original = OptiScalerOriginal<VkCreateFn>(gOptiScalerNgx.vkCreate);
+    if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    const auto result = original(commandBuffer, feature, parameters, output);
+    if (feature == NVSDK_NGX_Feature_FrameGeneration) gHostFgFeatures.Add(CreatedHandle(result, output));
     return result;
+}
+
+NVSDK_NGX_Result NVSDK_CONV OptiScalerVkCreate1(void* device, void* commandBuffer, NVSDK_NGX_Feature feature,
+    const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** output)
+{
+    const auto original = OptiScalerOriginal<VkCreate1Fn>(gOptiScalerNgx.vkCreate1);
+    if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    const auto result = original(device, commandBuffer, feature, parameters, output);
+    if (feature == NVSDK_NGX_Feature_FrameGeneration) gHostFgFeatures.Add(CreatedHandle(result, output));
+    return result;
+}
+
+NVSDK_NGX_Result NVSDK_CONV OptiScalerVkRelease(NVSDK_NGX_Handle* handle)
+{
+    const auto original = OptiScalerOriginal<ReleaseFn>(gOptiScalerNgx.vkRelease);
+    if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    const HostFgRelease frameGeneration(handle);
+    return frameGeneration.Finish(original(handle));
 }
 
 // dx11nr.1: the runtime route's D3D11 entries, for DLSS 5 on DirectX 11 games (dlss5_d3d11.h). NVIDIA's calls always
@@ -1818,7 +1948,13 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Create(ID3D11DeviceContext* 
     // Keys read before NVIDIA's call, as on D3D12 (CreateDlssSource).
     const bool reconstruction = covered && dlss_sr::Handles(feature);
     const auto keys = reconstruction ? dlss5::ReadCreate(parameters) : dlss_sr::CreateKeys{};
-    const auto result = original(context, feature, parameters, output);
+    // dlss11preset.1: detection and the preset selection, as on D3D12 and Vulkan. Game/driver changes nothing.
+    dlss_sr::CreateCall sr{};
+    sr.api = dlss_sr::CreateApi::eD3D11;
+    sr.d3d11 = original;
+    sr.command = context;
+    const auto result = reconstruction ? dlss_sr::Create(I + dlss_sr::kD3D11Routes, sr, feature, parameters, output)
+        : original(context, feature, parameters, output);
     const uintptr_t created = CreatedHandle(result, output);
     // Another caller's DLSSNR stops DLSS 5, as on the D3D12 route.
     if (static_cast<uint32_t>(feature) == dlss5::kFeature && created) dlss5::ForeignCreated(_ReturnAddress(), routeModule);
@@ -1843,19 +1979,33 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Evaluate(ID3D11DeviceContext
         : NativeOriginal<EvaluateFn>(route, route.evaluate);
     const auto release = RouteRelease(route, route.release);
     if (create && evaluate && release) api.d3d12 = Dlss5Api(route, create, evaluate, release);
+    // dlss11preset.1: a live switch creates only on the immediate context, and only while every D3D11 entry is ours.
+    dlss_sr::CreateCall sr{};
+    sr.api = dlss_sr::CreateApi::eD3D11;
+    if (D3D11RouteCurrent(route)) sr.d3d11 = D3D11Original<dlss5::d3d11::CreateFn>(route, route.d3d11Create);
+    const auto release11 = D3D11Original<ReleaseFn>(route, route.d3d11Release);
     lock.unlock();
     if (!api.evaluate) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    game_inputs::OnDlssEvaluate11(context, parameters);   // dlss11input.1: the scene feed reads the call, and the call goes on as it is
+    if (dlss_sr::Active())
+    {
+        if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) sr.command = context;
+        api.target = dlss_sr::Evaluate(I + dlss_sr::kD3D11Routes, sr, release11, handle, parameters);
+    }
     return dlss5::d3d11::Evaluate(api, context, handle, parameters, callback);
 }
 
 template<size_t I> NVSDK_NGX_Result NVSDK_CONV D3D11Release(NVSDK_NGX_Handle* handle)
 {
+    if (process_exit::Underway()) return NVSDK_NGX_Result_Success;
     std::unique_lock lock(gCalls);
     const auto original = D3D11Original<ReleaseFn>(gRoutes[I], gRoutes[I].d3d11Release);
     lock.unlock();
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
     const bool owned = dlss5::d3d11::BeforeRelease(handle);
+    dlss_sr::BeforeRelease(I + dlss_sr::kD3D11Routes, original, handle);
     const auto result = original(handle);
+    dlss_sr::AfterRelease(I + dlss_sr::kD3D11Routes, handle, result);
     dlss5::d3d11::AfterRelease(handle, result, owned);
     return result;
 }
@@ -1972,9 +2122,13 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
     const uint64_t serial = found->evaluationSerial == UINT64_MAX ? 0 : ++found->evaluationSerial;
     const bool inputsValid = ReadEvaluationInput(parameters, input, &reads, legacyFrame ? serial : 0);
     if (inputsValid && input.index == 1) RefreshPresentationBuffers(route, *found, publication, adapter);
-    // Read once, so admission and completion of this call agree (flip-metering path only).
-    const bool flipMetered = ampere_flip_metering::Active();
     const bool repeatedOutput = inputsValid && found->batch.RepeatsOutput(reinterpret_cast<uintptr_t>(input.output));
+    const auto delivery = ampere_flip_metering::gPresentation.BeginEvaluation(
+        PresentationKey(*found), input.frame, input.count, input.index, repeatedOutput);
+    // The successful Present must belong to the output we are about to overwrite.
+    const bool flipMetered = delivery.reuse && found->batch.submitted
+        && found->batch.submitted <= found->batch.outputs.size()
+        && found->batch.outputs[found->batch.submitted - 1] == reinterpret_cast<uintptr_t>(input.output);
     const uint32_t rejected = ((gCreateDepth || gEvaluateDepth || gReleaseDepth) ? 0x01u : 0)
         | (!Ready() ? 0x02u : 0)
         | (!inputsValid ? 0x04u : 0)
@@ -2033,6 +2187,8 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
     found->outputWidth = desc.Width; found->outputHeight = desc.Height; found->outputFormat = desc.Format;
     if (route.beforeEvaluate) route.beforeEvaluate(command, reinterpret_cast<uintptr_t>(handle), parameters,
         reinterpret_cast<void*>(callback), 0, 0, route.evaluate, _ReturnAddress());
+    if (flipMetered && !ampere_flip_metering::gPresentation.StillCurrent(delivery))
+    { found->batch.Fail(input.frame, input.count, input.index); Reject(131); return kRejected; }
     bool providerExecuted = false;
     gEvaluationInput = input;
     const auto result = InvokeEvaluate(route, original, command, handle, parameters, callback, *found, providerExecuted);
@@ -2056,12 +2212,13 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandLis
     {
         if (!providerExecuted) { Reject(134); return kRejected; }
         if (found->batch.failed) { Reject(137); return kRejected; }
+        ampere_flip_metering::gPresentation.Submitted(delivery, input.frame, input.count, input.index);
         found->evaluated = true; gEvaluations.fetch_add(1);
         if (repeatedOutput && gFlipMeteredRepeats.fetch_add(1, std::memory_order_relaxed) == 0)
         {
             wchar_t detail[192]{};
             swprintf_s(detail, L"Ampere flip-metered batch admitted: index %d reused an earlier output "
-                L"(count=%d frame=%llu); repeated outputs are admitted while SetFlipConfig reports metering",
+                L"(count=%d frame=%llu); matching metered queue returned S_OK",
                 input.index, input.count, static_cast<unsigned long long>(input.frame));
             Report(detail);
         }
@@ -2099,10 +2256,12 @@ NVSDK_NGX_Result AmpereRelease(size_t I, std::unique_lock<std::recursive_mutex>&
             if (!f.Matches(handleValue, reinterpret_cast<uintptr_t>(route.module),
                     route.generation, ampere_gpu::Publication(), ampere_gpu::AdapterLuid()))
             { Reject(135); return kRejected; }
+            ampere_flip_metering::gPresentation.Bind({});
             const auto result = InvokeRelease(route, original, handle, f);
             const FeatureLifetimeEvent event = LifetimeEvent(FeatureLifetimePhase::eReleased, f);
             if (f.Release(result == NVSDK_NGX_Result_Success))
             {
+                RebindPresentation();
                 if (route.runtime) gFgLifetime.Released(I, handleValue);
                 gCertifiedMaximum.store(0, std::memory_order_release);
                 gPresentationBuffers.store(0, std::memory_order_release);
@@ -2145,6 +2304,7 @@ NVSDK_NGX_Result AmpereRelease(size_t I, std::unique_lock<std::recursive_mutex>&
 
 template<size_t I> NVSDK_NGX_Result NVSDK_CONV Release(NVSDK_NGX_Handle* handle)
 {
+    if (process_exit::Underway()) return NVSDK_NGX_Result_Success;
     std::unique_lock lock(gCalls);
     const auto original = RouteRelease(gRoutes[I], gRoutes[I].release);
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
@@ -2553,6 +2713,127 @@ bool PublishStartupCapabilities(Route& route, NVSDK_NGX_Parameter* parameters) n
     __except (EXCEPTION_EXECUTE_HANDLER) { return Reject(154); }
 }
 
+// xemfgcold.1: DLSS-G's fields in the capability parameters the runtime hands out (ngx_capability_policy.h), on every
+// GPU. Streamline's DLSS-G plug-in fixes its frame-count maximum from them at its startup, so a run whose DLSS-G
+// stays at one generated frame says here whether the DLSS-G provider published its maximum.
+struct CapabilityRead
+{
+    bool readable = false;
+    NVSDK_NGX_Result available = NVSDK_NGX_Result_Fail, maximum = NVSDK_NGX_Result_Fail,
+        model = NVSDK_NGX_Result_Fail, warp = NVSDK_NGX_Result_Fail;
+    unsigned int availableValue = 0, maximumValue = 0, modelValue = 0, warpValue = 0;
+};
+
+// No C++ object to unwind here: NGX owns the parameters, and a fault is recorded, never raised.
+CapabilityRead ReadCapabilityFields(NVSDK_NGX_Parameter* parameters) noexcept
+{
+    CapabilityRead read{};
+    __try
+    {
+        read.available = parameters->Get("FrameGeneration.Available", &read.availableValue);
+        read.maximum = parameters->Get("DLSSG.MultiFrameCountMax", &read.maximumValue);
+        read.model = parameters->Get("DLSSG.ModelVersion", &read.modelValue);
+        read.warp = parameters->Get("DLSSG.ReflexWarp.Available", &read.warpValue);
+        read.readable = true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { read.readable = false; }
+    return read;
+}
+
+std::mutex gCapabilityMutex;
+CapabilityEvidence gCapability{};                    // guarded by gCapabilityMutex
+auto gCapabilityVerdict = ngx_capability_policy::Verdict::eUnread;   // the last call's, guarded too
+std::atomic<uint32_t> gCapabilityReports{0};
+std::atomic<bool> gCapabilityRefusalReported{false};
+
+const wchar_t* CapabilityVerdictText(ngx_capability_policy::Verdict verdict) noexcept
+{
+    using ngx_capability_policy::Verdict;
+    switch (verdict)
+    {
+    case Verdict::ePublished:
+        return L"the DLSS-G provider published its frame-count maximum (Streamline's DLSS-G takes it, lifted to 5 where "
+            L"the mod patched its clamp)";
+    case Verdict::eZero:
+        return L"a maximum of 0: Streamline's DLSS-G assumes no multi-frame support and holds 1 generated frame";
+    case Verdict::eDeviceUnknown:
+        return L"the DLSS-G provider wrote its model but no maximum, as it does for a device it was not initialized on: "
+            L"Streamline's DLSS-G holds 1 generated frame";
+    case Verdict::eNoProviderFields:
+        return L"no field of the DLSS-G provider: NGX did not ask it, or it refused the call (it answers only NGX's "
+            L"runtime, and only with a device): Streamline's DLSS-G holds 1 generated frame";
+    case Verdict::eUnreadable:
+        return L"the parameters could not be read";
+    default:
+        return L"-";
+    }
+}
+
+const wchar_t* GpuFamilyName() noexcept
+{
+    switch (gpu_dispatch::Selected())
+    {
+    case gpu_dispatch::Family::eAda: return L"RTX 40";
+    case gpu_dispatch::Family::eBlackwell: return L"RTX 50";
+    case gpu_dispatch::Family::eAmpere: return L"RTX 30";
+    case gpu_dispatch::Family::eTuring: return L"RTX 20";
+    case gpu_dispatch::Family::eConflict: return L"conflict";
+    default: return L"not selected yet";
+    }
+}
+
+void ObserveCapabilities(NVSDK_NGX_Result result, NVSDK_NGX_Parameter* const* output) noexcept
+{
+    if (!ngx_capability_policy::Succeeded(static_cast<int32_t>(result)) || !output || !*output) return;
+    const CapabilityRead read = ReadCapabilityFields(*output);
+    const auto verdict = ngx_capability_policy::Classify(true, read.readable, static_cast<int32_t>(read.maximum),
+        read.maximumValue, static_cast<int32_t>(read.model));
+    uint32_t call = 0;
+    bool report = false;
+    {
+        std::lock_guard lock(gCapabilityMutex);
+        call = ++gCapability.calls;
+        gCapability.readable = read.readable;
+        gCapability.availableResult = static_cast<int32_t>(read.available);
+        gCapability.available = read.availableValue;
+        gCapability.maximumResult = static_cast<int32_t>(read.maximum);
+        gCapability.maximum = read.maximumValue;
+        gCapability.modelResult = static_cast<int32_t>(read.model);
+        gCapability.model = read.modelValue;
+        // The first calls, then every change of verdict, within a bound.
+        report = call <= 4 || verdict != gCapabilityVerdict;
+        gCapabilityVerdict = verdict;
+    }
+    if (!report || gCapabilityReports.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+    wchar_t detail[768]{};
+    swprintf_s(detail, L"NGX capability parameters (D3D12 runtime, call %u, GPU %ls): result=0x%08X "
+        L"FrameGeneration.Available=%u (0x%08X) DLSSG.MultiFrameCountMax=%u (0x%08X) DLSSG.ModelVersion=0x%X (0x%08X) "
+        L"DLSSG.ReflexWarp.Available=%u (0x%08X); %hs: %ls",
+        call, GpuFamilyName(), static_cast<uint32_t>(result),
+        read.availableValue, static_cast<uint32_t>(read.available),
+        read.maximumValue, static_cast<uint32_t>(read.maximum),
+        read.modelValue, static_cast<uint32_t>(read.model),
+        read.warpValue, static_cast<uint32_t>(read.warp),
+        ngx_capability_policy::VerdictName(verdict), CapabilityVerdictText(verdict));
+    Report(detail);
+}
+
+// The mod answered for the runtime itself (its entry was not current): Streamline's plug-ins then start without any
+// NGX capability, so DLSS-G holds one generated frame. Said once.
+void NoteCapabilityRefusal(bool vulkan) noexcept
+{
+    {
+        std::lock_guard lock(gCapabilityMutex);
+        ++gCapability.refusedByMod;
+    }
+    if (gCapabilityRefusalReported.exchange(true, std::memory_order_relaxed)) return;
+    wchar_t detail[320]{};
+    swprintf_s(detail, L"NGX capability parameters refused by the mod: its %ls GetCapabilityParameters entry on the NGX "
+        L"runtime is not current, so the call returned NotInitialized (GPU %ls)",
+        vulkan ? L"Vulkan" : L"D3D12", GpuFamilyName());
+    Report(detail);
+}
+
 // NVSDK_NGX_D3D12_GetCapabilityParameters and NVSDK_NGX_VULKAN_GetCapabilityParameters
 // share their signature and the RTX 30 startup bootstrap.
 template<size_t I, bool Vulkan = false> NVSDK_NGX_Result NVSDK_CONV Parameters(NVSDK_NGX_Parameter** output)
@@ -2560,7 +2841,12 @@ template<size_t I, bool Vulkan = false> NVSDK_NGX_Result NVSDK_CONV Parameters(N
     std::unique_lock lock(gCalls);
     // The RTX 30/20 bootstrap below needs a current entry (NativeOriginal is strict there).
     auto original = NativeOriginal<ParametersFn>(gRoutes[I], Vulkan ? gRoutes[I].vkParameters : gRoutes[I].parameters);
-    if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (!original)
+    {
+        lock.unlock();
+        NoteCapabilityRefusal(Vulkan);
+        return NVSDK_NGX_Result_FAIL_NotInitialized;
+    }
     const bool publishStartup = output && gStartupDepth
         && ampere_gpu::Ready() && AdapterVerified() && !gFatal.load()
         && gpu_dispatch::UsesTranslatedProgram()
@@ -2571,7 +2857,9 @@ template<size_t I, bool Vulkan = false> NVSDK_NGX_Result NVSDK_CONV Parameters(N
         // pinned route/generation above, then release gCalls so a provider can
         // synchronously wait for another intercepted operation.
         lock.unlock();
-        return original(output);
+        const auto result = original(output);
+        if (!Vulkan) ObserveCapabilities(result, output);
+        return result;
     }
     const auto result = original(output);
     if (result == NVSDK_NGX_Result_Success && *output)
@@ -2583,6 +2871,8 @@ template<size_t I, bool Vulkan = false> NVSDK_NGX_Result NVSDK_CONV Parameters(N
             Reject(failure); // Preserve the first fatal bootstrap reason.
         }
     }
+    lock.unlock();
+    if (!Vulkan) ObserveCapabilities(result, output);
     return result;
 }
 
@@ -2730,9 +3020,7 @@ NVSDK_NGX_Result VulkanCreate(size_t I, VulkanCreateCall call, bool create1, con
         bool forwarded = false;
         ~Attempt() { if (!forwarded) gCreateBlockedBeforeProvider.fetch_add(1, std::memory_order_relaxed); }
     } attempt;
-    if (!call.output || !call.command || gCreateDepth || gEvaluateDepth || gReleaseDepth
-        || gCurrentCreateAttempt != SIZE_MAX
-        || !gStartupComplete.load() || gFatal.load()) { Reject(120); return kRejected; }
+    if (BlockCreate(GraphicsApi::eVulkan, call.output != nullptr, call.command != nullptr)) return kRejected;
     gCertifiedMaximum.store(0, std::memory_order_release);
     *call.output = nullptr;
     // CreateFeature1 names its VkDevice; CreateFeature uses the device the host
@@ -2743,7 +3031,7 @@ NVSDK_NGX_Result VulkanCreate(size_t I, VulkanCreateCall call, bool create1, con
     { Reject(121); return kRejected; }
     const uint64_t packed = ampere_gpu::AdapterLuid();
     CreateAttemptScope createAttempt(route, entry, GraphicsApi::eVulkan);
-    if (!createAttempt) { Reject(120); return kRejected; }
+    if (!createAttempt) { BlockCreate(GraphicsApi::eVulkan, CreateBlock::eNoSlot); return kRejected; }
     if (before)
     {
         if (create1)
@@ -2808,6 +3096,7 @@ NVSDK_NGX_Result VulkanCreate(size_t I, VulkanCreateCall call, bool create1, con
             *call.output = nullptr;
             return kRejected;
         }
+        RebindPresentation();
         gCreatedFeatures.fetch_add(1);
         if (route.runtime) gFgLifetime.Created(I, free->handle);
         if (provider->legacyPresetReady)
@@ -2876,6 +3165,7 @@ NVSDK_NGX_Result VulkanEvaluate(size_t I, void* command, const NVSDK_NGX_Handle*
             const NVSDK_NGX_Handle* target = dlss_sr::Evaluate(I, create, release, handle, parameters);
             // The XeMFG Vulkan host's inputs, copied on this command buffer before DLSS reads them.
             xess_vulkan::CaptureDlssEvaluate(command, parameters);
+            scene_feed::vulkan_inputs::OnDlssEvaluate(command, parameters);   // V1.8.1: and the scene feed's
             const auto result = original(command, target, parameters, callback);
             dlss5::vulkan::AfterEvaluate(I, nrApi, command, handle, parameters, result);
             lock.lock();
@@ -2899,8 +3189,8 @@ NVSDK_NGX_Result VulkanEvaluate(size_t I, void* command, const NVSDK_NGX_Handle*
     const uint64_t serial = found->evaluationSerial == UINT64_MAX ? 0 : ++found->evaluationSerial;
     const bool inputsValid = ReadVulkanEvaluationInput(parameters, input, &view, &reads, legacyFrame ? serial : 0);
     if (inputsValid && input.index == 1) RefreshPresentationBuffers(route, *found, publication, adapter);
-    const bool flipMetered = ampere_flip_metering::Active();
-    const bool repeatedOutput = inputsValid && found->batch.RepeatsOutput(reinterpret_cast<uintptr_t>(input.output));
+    // There is no Vulkan presentation proof in the D3D12 NVAPI observer.
+    constexpr bool flipMetered = false;
     const uint32_t rejected = ((gCreateDepth || gEvaluateDepth || gReleaseDepth) ? 0x01u : 0)
         | (!Ready() ? 0x02u : 0)
         | (!inputsValid ? 0x04u : 0)
@@ -2968,14 +3258,6 @@ NVSDK_NGX_Result VulkanEvaluate(size_t I, void* command, const NVSDK_NGX_Handle*
         if (!providerExecuted) { Reject(134); return kRejected; }
         if (found->batch.failed) { Reject(137); return kRejected; }
         found->evaluated = true; gEvaluations.fetch_add(1);
-        if (repeatedOutput && gFlipMeteredRepeats.fetch_add(1, std::memory_order_relaxed) == 0)
-        {
-            wchar_t detail[192]{};
-            swprintf_s(detail, L"Ampere flip-metered batch admitted: index %d reused an earlier output "
-                L"(count=%d frame=%llu); repeated outputs are admitted while SetFlipConfig reports metering",
-                input.index, input.count, static_cast<unsigned long long>(input.frame));
-            Report(detail);
-        }
         gCertifiedMaximum.store(found->outputReuseLatched ? 1u : found->createdGeneratedFrames,
             std::memory_order_release);
         if (input.index == input.count)
@@ -3063,6 +3345,7 @@ NVSDK_NGX_Result NativeVulkanEvaluate(size_t I, void* command, const NVSDK_NGX_H
         reinterpret_cast<void*>(callback), 0, 0, entry, caller);
     const NVSDK_NGX_Handle* target = dlss_sr::Evaluate(I, create, release, handle, parameters);
     xess_vulkan::CaptureDlssEvaluate(command, parameters);
+    scene_feed::vulkan_inputs::OnDlssEvaluate(command, parameters);   // V1.8.1: and the scene feed's
     fault_capture::NgxCall ngx(entry, caller, command, reinterpret_cast<uintptr_t>(handle), parameters);
     const auto result = original(command, target, parameters, callback);
     ngx.Complete(static_cast<uint32_t>(result));
@@ -3105,6 +3388,7 @@ template<size_t I> NVSDK_NGX_Result NVSDK_CONV VkEvaluate(void* command, const N
 // releases as the D3D12 Release does.
 template<size_t I> NVSDK_NGX_Result NVSDK_CONV VkRelease(NVSDK_NGX_Handle* handle)
 {
+    if (process_exit::Underway()) return NVSDK_NGX_Result_Success;
     std::unique_lock lock(gCalls);
     const auto original = RouteRelease(gRoutes[I], gRoutes[I].vkRelease);
     if (!original) return NVSDK_NGX_Result_FAIL_NotInitialized;
@@ -3913,6 +4197,11 @@ bool XefgStandInAvailable() noexcept
     program.certifiedRing = RingMaximumGeneratedFrames();
     return xess_streamline_provider::TranslatedRoute(program);
 }
+CapabilityEvidence ReadCapabilityEvidence() noexcept
+{
+    std::lock_guard lock(gCapabilityMutex);
+    return gCapability;
+}
 uint32_t XefgRingMaximum() noexcept
 {
     if (!gpu_dispatch::UsesTranslatedProgram()) return 0;
@@ -3927,9 +4216,10 @@ uint32_t FailureCode() noexcept
 }
 ampere_diagnostics::Snapshot Diagnostics() noexcept
 {
+    const auto startup = gStartupObserver.Read();
     return {gFailures.First(), gFailures.Primary(), gFailures.Last(),
         gCreateAttempts.load(), gCreateBlockedBeforeProvider.load(), gEvaluateAttempts.load(),
-        gCandidateProviderVersion.load(), ampere_gpu::PreparationStage(), gStartupFailureMask.load()};
+        gCandidateProviderVersion.load(), ampere_gpu::PreparationStage(), startup.mask, startup.state, gFirstCreateRefusal.Read()};
 }
 bool EarlyInitObserved() noexcept { return gEarlyInit.load(std::memory_order_acquire); }
 // The Create gate's own startup terms. Before a startup has finished the mask is
@@ -3944,6 +4234,7 @@ HMODULE PresetProvider() noexcept
 { return reinterpret_cast<HMODULE>(gPresetProvider.load(std::memory_order_acquire)); }
 fg_lifetime::Snapshot ReadFrameGenerationLiveness() noexcept { return gFgLifetime.Read(); }
 bool FrameGenerationQuiescent() noexcept { return gFgLifetime.Quiescent(); }
+bool AnotherGeneratorLive() noexcept { return host_fg_features::AnotherGeneratorLive(gHostFgFeatures, gFgLifetime); }
 bool LegacySinglePreset() noexcept
 {
     if (gFatal.load()) return false;
@@ -3986,6 +4277,7 @@ void ObserveActiveWrapper(HMODULE module, uint64_t generation) noexcept
     gCertifiedMaximum.store(0, std::memory_order_release);
     gPresentationBuffers.store(0, std::memory_order_release);
     gActiveWrapperGeneration.store(0, std::memory_order_release);
+    ampere_flip_metering::gPresentation.Bind({});
     gActiveWrapper.store(base, std::memory_order_release);
     gActiveWrapperGeneration.store(generation, std::memory_order_release);
     gWrapperWriter.clear(std::memory_order_release);
@@ -4065,7 +4357,8 @@ void EndNativePreparation() noexcept
 }
 void BeginStartup() noexcept
 {
-    gCalls.lock(); ++gStartupDepth;
+    gCalls.lock();
+    if (++gStartupDepth == 1) gStartupObserver.Begin();
     if (GetModuleHandleW(L"RTX30MFGCore.dll") || GetModuleHandleW(L"RTX40MFGCore.dll"))
     { gFatal.store(true); Reject(156); }
     if (!gEarlyInit.load()) { gFatal.store(true); Reject(155); }
@@ -4092,6 +4385,7 @@ void EndStartup(bool accepted) noexcept
     const bool ready = missing == 0;
     gStartupFailureMask.store(missing, std::memory_order_release);
     gStartupComplete.store(ready);
+    if (gStartupDepth == 1) gStartupObserver.Finish(missing);
     if (ready) { gFailure.store(0); gFailures.Recover(); }
     else
     {
@@ -4313,6 +4607,7 @@ void ReturnWrapper(HMODULE module, bool stillMapped) noexcept
                 gCertifiedMaximum.store(0, std::memory_order_release);
                 gPresentationBuffers.store(0, std::memory_order_release);
                 gActiveWrapperGeneration.store(0, std::memory_order_release);
+                ampere_flip_metering::gPresentation.Bind({});
                 gActiveWrapper.store(0, std::memory_order_release);
                 gWrapperWriter.clear(std::memory_order_release);
             }
@@ -4412,6 +4707,17 @@ OptiScalerNgxRoute InstallOptiScalerNgxRoute(HMODULE optiscaler) noexcept
             reinterpret_cast<void*>(&OptiScalerEvaluate), gOptiScalerNgx.evaluate)
         && install("NVSDK_NGX_D3D12_CreateFeature", entry_detour::Kind::eOptiScalerNgxD3D12Create,
             reinterpret_cast<void*>(&OptiScalerCreate), gOptiScalerNgx.create);
+    // nvngxcap.1: only RTX 30/20 hold the frame count. Release first here too; without it a feature would stay in the
+    // set. A Vulkan entry that is missing keeps the hold in Vulkan games and changes nothing else.
+    if (ampere_provider_arch::Armed()
+        && install("NVSDK_NGX_VULKAN_ReleaseFeature", entry_detour::Kind::eOptiScalerNgxVulkanRelease,
+            reinterpret_cast<void*>(&OptiScalerVkRelease), gOptiScalerNgx.vkRelease))
+    {
+        install("NVSDK_NGX_VULKAN_CreateFeature", entry_detour::Kind::eOptiScalerNgxVulkanCreate,
+            reinterpret_cast<void*>(&OptiScalerVkCreate), gOptiScalerNgx.vkCreate);
+        install("NVSDK_NGX_VULKAN_CreateFeature1", entry_detour::Kind::eOptiScalerNgxVulkanCreate1,
+            reinterpret_cast<void*>(&OptiScalerVkCreate1), gOptiScalerNgx.vkCreate1);
+    }
     return installed ? OptiScalerNgxRoute::eInstalled : OptiScalerNgxRoute::eFailed;
 }
 

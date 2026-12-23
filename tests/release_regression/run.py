@@ -26,10 +26,13 @@ XESS_PAIR = {'libxess_fg.dll': 'EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762
 # here also runs beside the others under --jobs, so it must use nothing shared outside its own folder.
 FOCUS_STANDIN = {'factory-revision-menu', 'first-launch', 'first-launch-zh', 'first-launch-uk', 'first-launch-it',
                  'first-launch-sv', 'first-launch-tr', 'first-launch-vi', 'first-launch-fr', 'startup-menu',
+                 'd3d11-with-d3d12-menu',
                  'hdr-startup-menu', 'layered-menu', 'reshade-wrapped-menu', 'manual-upgrade-immediate-menu',
                  'interposer-entry-menu', 'interposer-host-menu', 'd3d11-menu', 'd3d11-mt-menu', 'd3d11-adapter-menu',
                  'd3d11-chain-menu', 'd3d11-after-d3d12', 'd3d12-with-d3d11-menu', 'engine-menu', 'keybinds-menu',
-                 'unreadable-imports-menu'}
+                 'unreadable-imports-menu', 'own-name-d3d11-menu', 'own-name-d3d11-adapter-menu',
+                 'd3d11-engine-menu', 'd3d11-engine-adapter-menu',
+                 'd3d11-early-parent-menu', 'd3d11-early-with-d3d12-menu'}
 # These move the real mouse through the low-level hook, raw input or DirectInput: only the real desktop proves them.
 FOCUS_CLAIM = {'directinput-menu', 'slowpump-menu', 'ownpump-menu', 'rawsink-menu'}
 
@@ -47,8 +50,8 @@ def runtime_log(executable):
         identity = ((identity ^ int.from_bytes(raw[i:i+2], 'little')) * 1099511628211) & 0xffffffffffffffff
     stem = executable.stem[:40].lower()
     stem = ''.join(c if c.isascii() and (c.isalnum() or c in '-_') else '_' for c in stem)
-    # Beside the executable (each case runs from its own writable folder).
-    return Path(executable).parent/f'RTXMFG-{stem}-{identity:016X}.log'
+    # In MFG-Unlocker beside the executable (each case runs from its own writable folder).
+    return Path(executable).parent/'MFG-Unlocker'/f'RTXMFG-{stem}-{identity:016X}.log'
 
 
 def main():
@@ -107,6 +110,12 @@ def main():
               ('unaligned-graphics-menu', 'WarpPresentHarness', 'unaligned-graphics-menu', 'winmm.dll'),
               ('rwx-unaligned-graphics-menu', 'WarpPresentHarness', 'rwx-unaligned-graphics-menu', 'winmm.dll'),
               ('unaligned-graphics-coexist-menu', 'WarpPresentHarness', 'unaligned-graphics-coexist-menu', 'winmm.dll'),
+              # noslfactory.1: Elden Ring's shape, unaligned factory imports and no Streamline anywhere near the game.
+              ('unaligned-graphics-nosl-menu', 'WarpPresentHarness', 'unaligned-graphics-nosl-menu', 'winmm.dll'),
+              # noslfactory.2: the same with an overlay hooking the factory entries afterwards (Steam at SteamAPI_Init):
+              # on the entry, and in Steam's own shape, which detours the candidate's relay past the entry's jumps.
+              ('unaligned-graphics-late-overlay-menu', 'WarpPresentHarness', 'unaligned-graphics-late-overlay-menu', 'winmm.dll'),
+              ('unaligned-graphics-steam-overlay-menu', 'WarpPresentHarness', 'unaligned-graphics-steam-overlay-menu', 'winmm.dll'),
               ('policy', 'NvidiaPolicyTests', '', 'winmm.dll'),
               ('dynamic-availability', 'DynamicAvailabilityTests', '', 'winmm.dll'),
               ('vulkan-menu-status', 'VulkanMenuStatusTests', '', 'winmm.dll'),
@@ -145,16 +154,27 @@ def main():
               # D3D11PresentHarness links no D3D12, like a DirectX 11 game; d3d11-mt-menu runs with the game's
               # multithread protection on. d3d11-after-d3d12 and d3d12-with-d3d11-menu are D3D12 applications with
               # a D3D11 device and window: no DirectX 11 menu there, and the D3D12 menu unchanged.
+              # dx12helper.1: d3d11-with-d3d12-menu is a DirectX 11 game whose upscaler has a D3D12 device, made after the
+              # D3D11 one: it keeps the DirectX 11 menu until the application makes a D3D12 swapchain.
               ('d3d11-menu', 'D3D11PresentHarness', 'd3d11-menu', 'winmm.dll'),
               ('d3d11-mt-menu', 'D3D11PresentHarness', 'd3d11-mt-menu', 'winmm.dll'),
               ('d3d11-adapter-menu', 'D3D11PresentHarness', 'd3d11-adapter-menu', 'winmm.dll'),
               ('d3d11-chain-menu', 'D3D11PresentHarness', 'd3d11-chain-menu', 'winmm.dll'),
               ('d3d11-after-d3d12', 'D3D11PresentHarness', 'd3d11-after-d3d12', 'winmm.dll'),
+              ('d3d11-with-d3d12-menu', 'D3D11PresentHarness', 'd3d11-with-d3d12-menu', 'winmm.dll'),
               ('d3d12-with-d3d11-menu', 'WarpPresentHarness', 'd3d12-with-d3d11-menu', 'winmm.dll')]
     cases += [(name, 'EngineFactoryTests', name, 'winmm.dll') for name in
               ('engine-direct', 'engine-dynamic', 'engine-late', 'engine-middleware', 'engine-external',
                'engine-conflict', 'engine-vulkan-resolver')]
     cases += [('engine-menu', 'WarpPresentHarness', 'engine-menu', 'winmm.dll')]
+    # dxginame.1: the DLL named dxgi.dll in a game without Streamline (Mirror's Edge Catalyst). Windows loads it with the
+    # executable, whose factory imports and lookups then reach its own exports instead of System32's: a renderer's
+    # resolver and imports, the DirectX 11 menu through the factory and through the device's adapter, and imports off an
+    # eight-byte boundary.
+    cases += [('own-name-resolver', 'EngineFactoryTests', 'engine-own-name', 'dxgi.dll'),
+              ('own-name-d3d11-menu', 'D3D11PresentHarness', 'd3d11-menu', 'dxgi.dll'),
+              ('own-name-d3d11-adapter-menu', 'D3D11PresentHarness', 'd3d11-adapter-menu', 'dxgi.dll'),
+              ('own-name-unaligned', 'WarpPresentHarness', 'own-name-unaligned', 'dxgi.dll')]
     cases += [(f'optiscaler-{mode}', 'OptiScalerHostTests', mode, 'winmm.dll') for mode in
               ('standalone', 'proxy', 'plugin', 'late', 'optin', 'hidden', 'shared', 'forza', 'forza-shared',
                'impostor', 'fakenvapi', 'streamline', 'second-streamline', 'streamline-device', 'streamline-warp',
@@ -166,10 +186,27 @@ def main():
     # keybinds.1: the Keybinds tab's saved form and mode selection, and its keys with the menu closed.
     cases += [('keybinds-policy', 'KeybindsPolicyTests', '', 'winmm.dll'),
               ('keybinds-menu', 'WarpPresentHarness', 'keybinds-menu', 'winmm.dll')]
+    # menuinput.1: what the game reads through DirectInput and raw input while the menu holds input.
+    cases += [('menu-input-gate', 'MenuInputGateTests', '', 'winmm.dll')]
     cases += [('small-stack-resolver', 'SmallStackResolverTests', 'small-stack', 'winmm.dll')]
+    # V1.8.1: a DXVK runtime's own Vulkan resolver reaches the menu's gateways; a DLL of the same name without DXVK's
+    # version resource keeps the native entries.
+    cases += [('dxvk-resolver', 'DxvkResolverTests', 'dxvk', 'winmm.dll')]
+    # enginedll.1: an engine DLL that looks DirectX up itself (Kingdom Come: Deliverance, GitHub issue 251) reaches the
+    # menu's gateways once the executable uses it; unused DLLs, mods, libraries and wrappers keep the native entries. Then
+    # the DirectX 11 menu itself through such a DLL's factory, and through its device's adapter.
+    cases += [('engine-lookup', 'EngineLookupTests', 'engine-lookup', 'winmm.dll'),
+              ('d3d11-engine-menu', 'D3D11PresentHarness', 'd3d11-engine-menu', 'winmm.dll'),
+              ('d3d11-engine-adapter-menu', 'D3D11PresentHarness', 'd3d11-engine-adapter-menu', 'winmm.dll')]
+    # earlyparent.1: a game that links D3D11 and takes its factory from the enumerated adapter before it creates its device
+    # (God of War, 2018), and the same executable with an upscaler's D3D12 device: the route is armed early, and once.
+    cases += [('d3d11-early-parent-menu', 'D3D11LinkedPresentHarness', 'd3d11-early-parent-menu', 'winmm.dll'),
+              ('d3d11-early-with-d3d12-menu', 'D3D11LinkedPresentHarness', 'd3d11-with-d3d12-menu', 'winmm.dll')]
     cases += [('log-retention', 'LogRetentionTests', 'retention', 'winmm.dll')]
     cases += [('interval-retention', 'LogRetentionTests', 'interval-retention', 'winmm.dll')]
     cases += [('log-location', 'LogRetentionTests', 'log-location', 'winmm.dll')]
+    # V1.8: an earlier version's files beside the executable are taken into MFG-Unlocker at the first launch.
+    cases += [('earlier-layout', 'LogRetentionTests', 'earlier-layout', 'winmm.dll')]
     cases += [(name, executable, 'vulkan', 'winmm.dll') for name, executable in (
         ('vulkan-direct', 'VulkanMenuTests'), ('vulkan-dynamic', 'VulkanDynamicMenuTests'),
         ('vulkan-streamline', 'VulkanStreamlineMenuTests'), ('vulkan-mixed', 'VulkanMixedMenuTests'))]
@@ -209,15 +246,44 @@ def main():
     # must take the mouse for that reason (issues 78 and 121, AION 2).
     unrouted = {'ownpump-menu', 'rawsink-menu'}
     # dx11menu.1: the D3D11 chains got the DirectX 11 renderer.
-    d3d11_menus = {'d3d11-menu', 'd3d11-mt-menu', 'd3d11-adapter-menu', 'd3d11-chain-menu'}
+    d3d11_menus = {'d3d11-menu', 'd3d11-mt-menu', 'd3d11-adapter-menu', 'd3d11-chain-menu',
+                   'own-name-d3d11-menu', 'own-name-d3d11-adapter-menu', 'd3d11-engine-menu', 'd3d11-engine-adapter-menu'}
+    # enginedll.1: what the log must say about the DLLs that look DirectX up themselves.
+    engine_lines = {name: ('renderer-imports result=armed (engine)',)
+                    for name in ('engine-lookup', 'd3d11-engine-menu', 'd3d11-engine-adapter-menu')}
+    engine_lines['engine-lookup'] += ('result=left-native reason=named_as_a_windows_dll',
+                                      'result=left-native reason=exports_directx_itself')
     # and the route each case must have taken.
     d3d11_routes = {'d3d11-adapter-menu': 'adapter-parent entry armed from application D3D11 device adapter',
+                    'own-name-d3d11-adapter-menu': 'adapter-parent entry armed from application D3D11 device adapter',
+                    'd3d11-engine-adapter-menu': 'adapter-parent entry armed from application D3D11 device adapter',
                     'd3d11-chain-menu': 'MFG_PROXY_UI state=active boundary=d3d11-swapchain-return',
                     'd3d11-after-d3d12': 'DirectX 11 swap chain in a D3D12 or Vulkan application',
+                    'd3d11-with-d3d12-menu': 'DirectX 11 game with a DirectX 12 device of its own',
                     'd3d12-with-d3d11-menu': 'DirectX 11 swap chain in a D3D12 or Vulkan application'}
     # and, in a D3D12 application, what must never appear: a DirectX 11 renderer or arming from its D3D11 device.
     d3d11_absent = {name: ('renderer registered api=d3d11', 'armed from application D3D11 device adapter')
                     for name in ('d3d11-after-d3d12', 'd3d12-with-d3d11-menu')}
+    # dx12helper.1: a D3D11 game with its upscaler's D3D12 device gets the DirectX 11 renderer too.
+    d3d11_menus.add('d3d11-with-d3d12-menu')
+    # earlyparent.1: armed from the enumerated adapter, and by nothing after it. Every other case keeps its own route: the
+    # line must not appear in a D3D12 application, beside OptiScaler, or where D3D11 is not linked.
+    early_parent = {'d3d11-early-parent-menu', 'd3d11-early-with-d3d12-menu'}
+    d3d11_menus |= early_parent
+    d3d11_routes['d3d11-early-with-d3d12-menu'] = d3d11_routes['d3d11-with-d3d12-menu']
+    # noslfactory.1: which boundary armed the factory imports DllMain deferred. With sl.interposer.dll beside the
+    # executable (MSFS 2024's layout) they stay with slInit; with no Streamline (Elden Ring) the first boundary outside
+    # the loader arms them. These cases are staged without the interposer fixture.
+    late_overlay = {'unaligned-graphics-late-overlay-menu', 'unaligned-graphics-steam-overlay-menu'}
+    no_interposer = {'unaligned-graphics-nosl-menu'} | late_overlay
+    deferred_boundary = {'unaligned-graphics-menu': 'stay with slInit', 'rwx-unaligned-graphics-menu': 'stay with slInit',
+                         'unaligned-graphics-coexist-menu': 'stay with slInit',
+                         'unaligned-graphics-nosl-menu': 'armed outside the loader: no Streamline'}
+    deferred_boundary.update({name: 'armed outside the loader: no Streamline' for name in late_overlay})
+    # noslfactory.2: with an overlay stacked on the relays, the executable's factory calls through it are taken and the
+    # overlay's own (the fixture's ForeignFactory) stay native, each logged by name.
+    stacked_verdicts = ("the game's call through a detour stacked on this relay is taken",
+                        "left native: a stacked detour's call, not the game's own")
     def focus_of(name):
         if args.focus == 'real':
             return None
@@ -236,9 +302,17 @@ def main():
                          'ControlWrapperFixture.dll', 'ExistingOverlayFixture.dll', 'ScopedCallerFixture.dll', 'EngineFactoryFixture.dll',
                          'OptiScalerHostFixture.dll', 'OptiScalerMenuTabFixture.dll', 'FakeNvapiFixture.dll', 'MaximumClampFixture.dll',
                          'RendererHostFixture.dll', 'RendererDynamicFixture.dll'):
+            if filename == 'sl.interposer.dll' and name in no_interposer | early_parent:
+                continue
             shutil.copy2(harness/filename, destination/filename)
         for filename in ('LateEngineFixture.dll', 'sl.enginefixture.dll'):
             shutil.copy2(harness/'EngineFactoryFixture.dll', destination/filename)
+        if name == 'dxvk-resolver':
+            for filename in ('DxvkRuntimeFixture.dll', 'DxvkImpostorFixture.dll'):
+                shutil.copy2(harness/filename, destination/filename)
+        if name in engine_lines:
+            for filename in ('EngineLookupFixture.dll', 'EngineLinkedFixture.dll', 'EngineWrapperFixture.dll'):
+                shutil.copy2(harness/filename, destination/filename)
         if (harness/'hotpatch'/'sl.interposer.dll').is_file():
             (destination/'hotpatch').mkdir()
             shutil.copy2(harness/'hotpatch'/'sl.interposer.dll', destination/'hotpatch'/'sl.interposer.dll')
@@ -252,20 +326,25 @@ def main():
             (destination/'OptiScaler').mkdir()
             for filename in XESS_PAIR:
                 shutil.copy2(args.xess_pair/filename, destination/'OptiScaler'/filename)
+        # V1.8: the menu's settings are in MFG-Unlocker beside the executable. first-launch writes none, so the
+        # candidate makes the folder itself.
+        settings = destination/'MFG-Unlocker'/'RTX40MFG-UI.ini'
+        if name != 'first-launch':
+            settings.parent.mkdir(exist_ok=True)
         if name in languages:
-            (destination/'RTX40MFG-UI.ini').write_text(f'[Overlay]\nLanguage={languages[name]}\n', encoding='utf-8')
-        elif name in ('pinned-fps-menu', 'd3d11-menu'):
+            settings.write_text(f'[Overlay]\nLanguage={languages[name]}\n', encoding='utf-8')
+        elif name in ('pinned-fps-menu', 'd3d11-menu', 'own-name-d3d11-menu'):
             # d3d11-menu: the saved readout must not appear in a DirectX 11 game (no frame generation rates).
-            (destination/'RTX40MFG-UI.ini').write_text(
+            settings.write_text(
                 '[Overlay]\nFirstLaunchMenuShown=1\nPinnedFps=1\n', encoding='utf-8')
         elif name == 'keybinds-menu':
             # keybinds.1: Ctrl+Page Up raises and F9 toggles the FPS readout; 6x is bound to Backspace, the menu key,
             # which stays the menu's. keybinds.3: F7 is the next DLSS preset (no DLSS runs here, so it writes nothing).
-            (destination/'RTX40MFG-UI.ini').write_text(
+            settings.write_text(
                 '[Overlay]\nFirstLaunchMenuShown=1\n[Keybinds]\nRaiseMultiplier=Ctrl+0x21\nFpsReadout=0x78\n'
                 'Mode6x=0x08\nDlssPresetNext=0x76\n', encoding='utf-8')
         elif name != 'first-launch':
-            (destination/'RTX40MFG-UI.ini').write_text(
+            settings.write_text(
                 '[Overlay]\nFirstLaunchMenuShown=1\n', encoding='utf-8')
         provider_hash = sha(args.provider) if mode == 'provider' else None
         probe_hash = sha(args.probe_wrapper) if mode == 'probe' else None
@@ -336,9 +415,34 @@ def main():
             if label in d3d11_routes:
                 row['d3d11Route'] = d3d11_routes[label] in log
                 row['passed'] &= row['d3d11Route']
+            if label in engine_lines:
+                row['engineLogged'] = all(text in log for text in engine_lines[label])
+                row['passed'] &= row['engineLogged']
             if label in d3d11_absent:
                 row['d3d11Absent'] = not any(text in log for text in d3d11_absent[label])
                 row['passed'] &= row['d3d11Absent']
+            early_armed = 'MFG_PROXY_UI adapter-parent entry armed before the D3D11 device' in log
+            if label in early_parent:
+                row['earlyParentOnce'] = early_armed and log.count('MFG_PROXY_UI adapter-parent entry armed') == 1
+                row['passed'] &= row['earlyParentOnce']
+            elif early_armed:
+                row['earlyParentUnexpected'] = True
+                row['passed'] = False
+            if label in deferred_boundary:
+                # Exactly one decision, the expected one.
+                decisions = log.count('MFG_PROXY_UI deferred factory imports ')
+                row['deferredBoundary'] = decisions == 1 and f'MFG_PROXY_UI deferred factory imports {deferred_boundary[label]}' in log
+                row['passed'] &= row['deferredBoundary']
+            if label in no_interposer:
+                # noslfactory.3: the menu factory's adapter armed the adapter-parent route (no device gateway).
+                row['adapterParentFromMenuFactory'] = ('MFG_PROXY_UI adapter-parent entry armed from an adapter the menu'
+                                                       ' factory gave the executable') in log
+                row['passed'] &= row['adapterParentFromMenuFactory']
+            if label in late_overlay:
+                relay_lines = [line for line in log.splitlines() if 'MFG_PROXY_UI factory relay api=' in line]
+                row['stackedVerdicts'] = all(any('forwarder=ScopedCallerFixture.dll' in line and verdict in line
+                                                 for line in relay_lines) for verdict in stacked_verdicts)
+                row['passed'] &= row['stackedVerdicts']
             if provider_hash:
                 row['providerSHA256'] = provider_hash
                 row['providerUnchanged'] = sha(args.provider) == provider_hash

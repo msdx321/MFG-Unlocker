@@ -7,6 +7,7 @@
 #include "standalone_policy.h"
 #include "sdk_pacing.h"
 #include "module_list.h"
+#include "ngx_provider_policy.h"
 #include <string>
 #include <MinHook.h>
 #include <Psapi.h>
@@ -176,6 +177,35 @@ template<auto H> constexpr bool kHostLifecycle = false;
 template<> constexpr bool kHostLifecycle<&Hook_xefgSwapChainDestroy> = true;
 template<> constexpr bool kHostLifecycle<&Hook_xefgSwapChainD3D12InitFromSwapChain> = true;
 template<> constexpr bool kHostLifecycle<&Hook_xefgSwapChainD3D12InitFromSwapChainDesc> = true;
+// Observe only the three ordinary host calls already forwarded directly.
+// The observer releases fgMutex before entering the SDK and never queries it.
+template<auto H> constexpr xess_host::Operation kObserve = xess_host::Operation::eOther;
+template<> constexpr xess_host::Operation kObserve<&Hook_xefgSwapChainSetEnabled> = xess_host::Operation::eEnable;
+template<> constexpr xess_host::Operation kObserve<&Hook_xefgSwapChainSetPresentId> = xess_host::Operation::ePresentId;
+template<> constexpr xess_host::Operation kObserve<&Hook_xefgSwapChainGetLastPresentStatus> = xess_host::Operation::eStatus;
+template<auto Member, auto Hook, class Value>
+auto ForwardObserved(xefg_swapchain_handle_t handle, Value value)
+{
+    constexpr auto op = kObserve<Hook>;
+    uint32_t argument{};
+    if constexpr (op != xess_host::Operation::eStatus) argument = value;
+    if (tVulkanHostCall) return (original.*Member)(handle, value);
+    const DWORD incoming = GetLastError();
+    const auto call = BeginHostObservation(handle, op, argument);
+    SetLastError(incoming);
+    const auto result = (original.*Member)(handle, value);
+    if (call.generation) {
+        const DWORD error = GetLastError();
+        xess_host::Sample sample{};
+        if constexpr (op == xess_host::Operation::eStatus)
+            if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS && value)
+                sample = {true, value->isFrameGenEnabled != 0, static_cast<uint32_t>(value->framesPresented),
+                    static_cast<int32_t>(value->frameGenResult)};
+        FinishHostObservation(handle, call, argument, static_cast<int32_t>(result), sample);
+        SetLastError(error);
+    }
+    return result;
+}
 // Names the gateway's entry point once per process; defined after `entries`.
 void LogFirstCall(void* gateway, void* caller) noexcept;
 // hosthandle.1: names the entry point and the module a host context's call came from, once per entry point.
@@ -203,7 +233,11 @@ struct Gateway<Member, Hook, Result(*)(Args...)> {
         }
         const bool host = xemfg_standalone::HostRoutedCall(hostCaller, hostHandle);
         if constexpr (!kHostLifecycle<Hook>)
-            if (host && HostOwnedFirst(args...)) return (original.*Member)(args...);
+            if (host && HostOwnedFirst(args...)) {
+                if constexpr (kObserve<Hook> != xess_host::Operation::eOther)
+                    return ForwardObserved<Member, Hook>(args...);
+                else return (original.*Member)(args...);
+            }
         HostCallScope scope(host);
         return Hook(args...);
     }
@@ -456,12 +490,25 @@ bool KnownExports(HMODULE module, bool fg, CandidateCheck& check) noexcept
     check.reason = nullptr;
     return true;
 }
+int ExportTableHas(HMODULE module, const char* wanted) noexcept;
+// sdkreplace.1: a DLSS-G replacement with XeFG's public API (FakeXEMFG's dlssg_to_xefg). One pair is kept per process,
+// so taking it for Intel's XeFG, loaded later, left the XeMFG provider refusing (xefg_build_not_profiled).
+bool DlssgReplacement(HMODULE module) noexcept
+{
+    const bool exportsNgx = ExportTableHas(module, "NVSDK_NGX_D3D12_Init") > 0
+        || ExportTableHas(module, "NVSDK_NGX_VULKAN_Init") > 0;
+    wchar_t path[1024]{};
+    const DWORD length = GetModuleFileNameW(module, path, DWORD(std::size(path)));
+    return ngx_provider::IsDlssgReplacement(length < std::size(path) ? std::wstring_view(path, length)
+        : std::wstring_view{}, exportsNgx);
+}
 bool Candidate(HMODULE module, bool fg, CandidateCheck& check) noexcept
 {
     check = {};
     const auto version = RawProc(module, fg ? "xefgSwapChainGetVersion" : "xellGetVersion");
     if (!version) { check.reason = "no_version_export"; return false; }
     check.versioned = true;
+    if (DlssgReplacement(module)) { check.reason = "dlssg_replacement"; return false; }
     if (!OwnCode(module, reinterpret_cast<void*>(version))) { check.reason = "version_outside_code"; return false; }
     if (fg) {
         xefg_swapchain_version_t v{};
@@ -635,6 +682,7 @@ struct SeenModules
 };
 }
 HMODULE Self() noexcept { return selfReady.load(std::memory_order_acquire) ? selfModule : nullptr; }
+bool StandaloneHostCall() noexcept { return tVulkanHostCall; }
 VulkanHostCallScope::VulkanHostCallScope() noexcept : previous(tVulkanHostCall) { tVulkanHostCall = true; }
 VulkanHostCallScope::~VulkanHostCallScope() { tVulkanHostCall = previous; }
 GatewaySleepScope::GatewaySleepScope() noexcept : previous(tGatewaySleep) { tGatewaySleep = true; }
