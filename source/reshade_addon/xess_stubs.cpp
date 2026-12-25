@@ -23,7 +23,7 @@ std::shared_ptr<const Snapshot> ReadSnapshot() noexcept { return {}; }
 
 namespace xess_d3d12
 {
-void Configure(bool, uint32_t) noexcept {}
+void Configure(bool, uint32_t, bool) noexcept {}
 void SetFpsLimit(uint32_t) noexcept {}
 void SetDynamic(bool, uint32_t, int, bool, bool) noexcept {}
 bool Ready() noexcept { return false; }
@@ -73,6 +73,7 @@ bool ShimInstalled() noexcept { return false; }
 namespace ngx_provider
 {
 bool Offered() noexcept { return false; }
+void FlushExportProbes() noexcept {}
 }
 
 namespace ngx_provider_registration
@@ -99,6 +100,7 @@ bool BehindStreamline() noexcept { return false; }
 namespace xess_streamline_provider
 {
 void Configure(bool, uint32_t) noexcept {}
+uint32_t KeyValue() noexcept { return 2; } // Off
 bool Wanted() noexcept { return false; }
 bool Prepared() noexcept { return false; }
 uint32_t Live() noexcept { return 0; }

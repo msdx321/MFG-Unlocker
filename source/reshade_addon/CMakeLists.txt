@@ -43,7 +43,7 @@ endif()
 
 # single_module_addon.cpp repeats the backend half of single_module.cpp's DllMain. When an upstream merge changes
 # that file, compare the two, then record the new digest here (CRLF-normalized SHA-256 of single_module.cpp).
-set(MFG_REVIEWED_SINGLE_MODULE 427F5EF6B244215A4C2ADBB0137D2BB16A0DDD422F364DE9AADCCB6A1286AF8D)
+set(MFG_REVIEWED_SINGLE_MODULE 0426E8E665BFE4F4B9EF78296167C4842F8EB253E151F9BC298A0B756B2B328A)
 file(READ "${MFG_NATIVE}/single_module.cpp" single_module_text)
 string(REPLACE "\r\n" "\n" single_module_text "${single_module_text}")
 string(SHA256 single_module_digest "${single_module_text}")
@@ -132,17 +132,28 @@ target_include_directories(MfgAddonMinHook PUBLIC "${MFG_NATIVE}/third_party/min
 target_compile_definitions(MfgAddonMinHook PRIVATE WIN32_LEAN_AND_MEAN)
 set_target_properties(MfgAddonMinHook PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-add_library(MfgAddonObjects OBJECT ${MFG_CORE_SOURCES} ${MFG_EMBEDDED_PAYLOAD_SOURCES}
-    "${MFG_NATIVE}/session_diagnostics.cpp" "${MFG_NATIVE}/single_overlay.cpp"
-    "${MFG_NATIVE}/overlay_application_imports.cpp" "${MFG_NATIVE}/caller_scoped_import.cpp"
-    "${MFG_NATIVE}/gpu_name_override.cpp" "${MFG_NATIVE}/overlay_install.cpp" "${MFG_NATIVE}/localization.cpp"
-    "${MFG_NATIVE}/witcher_dots/geometry.cpp" "${MFG_NATIVE}/witcher_dots/shader_ir.cpp"
-    "${MFG_NATIVE}/witcher_dots/shader_cache.cpp" "${MFG_NATIVE}/witcher_dots/game_profile.cpp"
-    "${MFG_NATIVE}/witcher_dots/game_discovery.cpp" "${MFG_NATIVE}/witcher_dots/gpu_runtime.cpp"
-    "${MFG_NATIVE}/witcher_dots/witcher_dots.cpp"
-    "${MFG_NATIVE}/rtx_hair/lss_ir.cpp" "${MFG_NATIVE}/rtx_hair/lss_dxil.cpp"
-    "${MFG_NATIVE}/rtx_hair/dots_builder.cpp" "${MFG_NATIVE}/rtx_hair/instance_patch.cpp" "${MFG_NATIVE}/rtx_hair/universal_hair.cpp"
-    single_module_addon.cpp frontend_addon.cpp proxy_stubs.cpp xess_stubs.cpp reshade_addon.cpp)
+# The x64 FXC tools can be under the 32-bit KitsRoot10 even for a 64-bit build.
+find_program(scene_fxc fxc.exe
+    PATHS "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
+    REGISTRY_VIEW BOTH NO_DEFAULT_PATH NO_CACHE REQUIRED)
+set(scene_shaders "${MFG_NATIVE}/scene_feed/shaders")
+file(GLOB scene_inputs CONFIGURE_DEPENDS "${scene_shaders}/*.hlsl" "${scene_shaders}/*.hlsli")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${scene_shaders}/build_shaders.py"
+    "${scene_fxc}" "${MFG_GENERATED}/scene_feed_dxbc" COMMAND_ERROR_IS_FATAL ANY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${scene_shaders}/build_shaders.py" ${scene_inputs})
+
+# Follow the native target's extra translation units, excluding the two files compiled by
+# our wrappers and the proxy's renderer, input handling and swapchain-dependent features.
+if(NOT upstream_cmake MATCHES "add_library\\(MfgSingleObjects[ \t\r\n]+OBJECT([^)]*)\\)")
+    message(FATAL_ERROR "source/native/CMakeLists.txt no longer defines MfgSingleObjects")
+endif()
+string(REGEX MATCHALL "[A-Za-z0-9_./-]+\\.cpp" single_sources "${CMAKE_MATCH_1}")
+list(FILTER single_sources EXCLUDE REGEX "^(single_module|reshade_frontend|menu_input_gate|overlay_(platform|dx11|dx12|dxgi_proxy|back_buffers|adapter_parent|vulkan))\\.cpp$")
+list(FILTER single_sources EXCLUDE REGEX "^(scene_feed|game_inputs|xess)/")
+list(TRANSFORM single_sources PREPEND "${MFG_NATIVE}/")
+add_library(MfgAddonObjects OBJECT ${MFG_CORE_SOURCES} ${single_sources} ${MFG_EMBEDDED_PAYLOAD_SOURCES}
+    single_module_addon.cpp frontend_addon.cpp proxy_stubs.cpp scene_feed_stubs.cpp xess_stubs.cpp reshade_addon.cpp)
 target_compile_features(MfgAddonObjects PRIVATE cxx_std_20)
 target_compile_options(MfgAddonObjects PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/Zi>)
 # IMGUI_DISABLE_OBSOLETE_FUNCTIONS matches ReShade's own ImGui build: it changes ImGuiIO's layout.
