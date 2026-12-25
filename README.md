@@ -36,24 +36,24 @@ Upstream's own README follows after the line below.
 5. Start the game, turn on Frame Generation, press ReShade's menu key (**Home**
    by default) and open the **MFG Unlocker** tab.
 
-Settings, logs and the status file are the same as upstream's
-(`RTXMFG-Universal.json`, `RTX40MFG-UI.ini` and the `RTXMFG-*` logs beside the
-game executable), so switching between the add-on and the proxy DLL keeps your
-choices.
+The add-on and proxy DLL share settings, logs and status files in the
+`MFG-Unlocker` folder beside the game executable. Upstream moves earlier
+settings into that folder on first use.
 
 ### Differences from the proxy DLL
 
 - **The menu key is ReShade's.** The menu lives in ReShade's window. The pinned
-  FPS readout and the DLSS 5 Compare labels still draw over the game when
+  FPS and latency readouts and the DLSS 5 Compare labels still draw when
   ReShade's window is closed.
 - **V-Sync: Off** uses ReShade's per-swapchain sync interval. It applies when
   the game creates or resizes its swapchain (changing resolution or window mode
   does this), not instantly. Its status row uses the Vulkan wording
   (`FIFO -> IMMEDIATE`), which here means interval 0. Vulkan games have no
   V-Sync Off in the add-on.
-- **XeMFG standalone is not included**: it replaces the game's swapchain itself,
-  which conflicts with ReShade's. DLSS MFG, the DLSS presets, DLSS 5, the Reflex
-  FPS limit and the Witcher 3 path traced hair fix are the same as upstream.
+- **ReShade owns the swapchain.** XeMFG standalone and the live SceneFeed
+  path for games without native DLSS require the proxy's swapchain handling.
+  Use the upstream proxy for those features. The add-on retains DLSS MFG,
+  DLSS presets, DLSS 5, the Reflex FPS limit and the Witcher 3 hair fix.
 - **RTX 30 and RTX 20** DLSS Frame Generation needs upstream's embedded SM86
   kernel cache, a private build input. A build without it supports RTX 50 and
   RTX 40 only.
@@ -76,7 +76,8 @@ All inputs are public:
   as a [DirectXShaderCompiler release](https://github.com/microsoft/DirectXShaderCompiler/releases)
   (`bin/x64/dxc.exe`). An unpinned compiler's SPIR-V is not the output
   upstream validated, and the build lists the passes that differ.
-- Visual Studio 2022 or 2026 (x64 C++), CMake 3.24 or newer and Python 3.10 or newer.
+- Visual Studio 2022 or 2026 (x64 C++ with Windows SDK and FXC), CMake 3.24
+  or newer and Python 3.10 or newer.
 
 ```powershell
 ./source/reshade_addon/build.ps1 `
@@ -93,14 +94,14 @@ The add-on is written to `build/reshade_addon/Release/MFGUnlocker.addon64`.
 
 How the add-on reuses upstream's code without changing it:
 
-- `CMakeLists.txt` is a separate project. It reads the backend's source list
-  (`MFG_UNLOCK_CORE_SOURCES`) from `source/native/CMakeLists.txt` and runs
+- `CMakeLists.txt` reads the core and single-module source lists from
+  `source/native/CMakeLists.txt`, filters out proxy-specific files and runs
   upstream's code generators.
 - `single_module_addon.cpp` and `frontend_addon.cpp` compile upstream's
   `single_module.cpp` and `reshade_frontend.cpp` (the menu panel) as they are,
   against ReShade's Dear ImGui.
-- `proxy_stubs.cpp` and `proxy_generated/` stand in for the proxy DLL's own
-  presentation layer and exports, which ReShade replaces.
+- `proxy_stubs.cpp`, `proxy_generated/`, `scene_feed_stubs.cpp` and
+  `xess_stubs.cpp` cover the proxy exports and inactive swapchain features.
 - `reshade_addon.cpp` registers with ReShade and maps its swapchain and present
   events to the backend: DLSS 5 Present stage, frame telemetry and V-Sync Off.
 

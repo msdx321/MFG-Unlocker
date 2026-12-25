@@ -32,6 +32,8 @@
 #include "vsync_control.h"
 #include "present_counter.h"
 #include "dlss5.h"
+#include "mod_folder.h"
+#include "scene_feed/camera_only_motion.h"
 
 #include <imgui.h>
 #include <reshade.hpp>
@@ -95,20 +97,18 @@ bool Supported(device_api api) noexcept
     return api == device_api::d3d12 || api == device_api::vulkan;
 }
 
-bool Foreground(HWND window) noexcept
-{
-    const HWND foreground = GetForegroundWindow();
-    return window && foreground && (window == foreground || GetAncestor(window, GA_ROOT) == foreground);
-}
-
 // gChainsMutex held.
 const Chain* PrincipalLocked() noexcept
 {
+    if (gChains.empty()) return nullptr;
+    if (gChains.size() == 1) return &gChains.front();
+    const HWND active = GetForegroundWindow();
     const Chain* best = nullptr;
     bool bestForeground = false;
     for (const Chain& chain : gChains)
     {
-        const bool foreground = Foreground(chain.window);
+        const bool foreground = active && chain.window
+            && (chain.window == active || GetAncestor(chain.window, GA_ROOT) == active);
         if (!best || (foreground && !bestForeground)
             || (foreground == bestForeground && chain.area > best->area))
         {
@@ -119,12 +119,12 @@ const Chain* PrincipalLocked() noexcept
     return best;
 }
 
-bool Principal(swapchain* object, uint64_t* telemetryOwner = nullptr) noexcept
+bool Principal(swapchain* object, Chain* snapshot = nullptr) noexcept
 {
     std::lock_guard lock(gChainsMutex);
     const Chain* chain = PrincipalLocked();
     if (!chain || chain->object != object) return false;
-    if (telemetryOwner) *telemetryOwner = chain->telemetryOwner;
+    if (snapshot) *snapshot = *chain;
     return true;
 }
 
@@ -200,33 +200,50 @@ void OnDestroySwapchain(swapchain* object, bool resize)
         gChains.end());
 }
 
-// DLSS 5 Present stage: the application's current image, processed on its
-// presentation queue before ReShade's effects and overlay and before the
-// Present reaches the next layer (Streamline DLSS-G reads it there).
+// Submit camera motion and the DLSS 5 Present stage before ReShade's effects
+// and overlay and before Streamline DLSS-G reads the frame.
 void OnPresent(command_queue* queue, swapchain* object, const rect*, const rect*, uint32_t dirtyRects, const rect*)
 {
-    if (!single_module::OwnsBackend() || !queue || queue->get_device()->get_api() != device_api::d3d12) return;
-    // Dirty-rect presentation reuses pixels outside its rectangles, which
-    // whole-image processing would change.
-    if (dirtyRects || !dlss5::PresentStageSelected() || !Principal(object)) return;
+    // Both passes need a whole frame. Dirty rectangles preserve the other pixels.
+    if (!single_module::OwnsBackend() || !queue || dirtyRects) return;
+    const bool camera = scene_feed::camera_only::Enabled();
+    const bool dlss = dlss5::PresentStageSelected();
+    if (!camera && !dlss) return;
+    device* const owner = queue->get_device();
+    if (owner->get_api() != device_api::d3d12 || !Principal(object)) return;
     single_overlay::InternalScope internal;
+    auto* const native = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    if (!native) return;
+    if (camera)
+    {
+        // The camera engine retains the queue. Only repeat its COM queries
+        // when ReShade presents on a different queue.
+        static std::atomic<ID3D12CommandQueue*> cameraQueue{nullptr};
+        if (cameraQueue.load(std::memory_order_relaxed) != native)
+        {
+            scene_feed::camera_only::NotePresentQueue(native);
+            cameraQueue.store(native, std::memory_order_relaxed);
+        }
+        scene_feed::camera_only::BeforePresent();
+    }
+    if (!dlss) return;
     const resource buffer = object->get_current_back_buffer();
-    const resource_desc desc = queue->get_device()->get_resource_desc(buffer);
+    const resource_desc desc = owner->get_resource_desc(buffer);
     dlss5::PresentTarget target{};
-    target.queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    target.queue = native;
     target.buffer = reinterpret_cast<ID3D12Resource*>(buffer.handle);
     target.colorSpace = DxgiColorSpace(object->get_color_space(), desc.texture.format);
     target.owner = reinterpret_cast<uintptr_t>(object);
-    if (target.queue && target.buffer) dlss5::Present(target);
+    if (target.buffer) dlss5::Present(target);
 }
 
 void OnFinishPresent(command_queue*, swapchain* object)
 {
     if (!single_module::OwnsBackend()) return;
-    uint64_t owner = 0;
-    if (!Principal(object, &owner)) return;
+    Chain chain;
+    if (!Principal(object, &chain)) return;
     single_overlay::InternalScope internal;
-    if (object->get_device()->get_api() == device_api::vulkan)
+    if (chain.api == device_api::vulkan)
     {
         frame_telemetry::SampleVulkanPresent();
         return;
@@ -236,33 +253,20 @@ void OnFinishPresent(command_queue*, swapchain* object)
     const auto native = reinterpret_cast<IDXGISwapChain*>(object->get_native());
     UINT count = 0;
     const bool available = native && SUCCEEDED(native->GetLastPresentCount(&count));
-    frame_telemetry::SamplePresentCounter(owner, count, available);
+    frame_telemetry::SamplePresentCounter(chain.telemetryOwner, count, available);
 }
 
 // ---------------------------------------------------------------------------
-// Menu language: RTX40MFG-UI.ini [Overlay] Language beside the game's
-// executable, shared with the proxy DLL's menu (auto, en or a catalog code).
+// Menu language: share the proxy's [Overlay] Language setting.
 
 bool gLanguageLoaded = false;
 bool gLanguageSaveFailed = false;
-
-std::wstring PreferencesPath()
-{
-    std::wstring path(32768, L'\0');
-    const DWORD count = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!count || count >= path.size()) return {};
-    path.resize(count);
-    const size_t end = path.find_last_of(L"\\/");
-    if (end == std::wstring::npos) return {};
-    path.resize(end + 1);
-    return path + L"RTX40MFG-UI.ini";
-}
 
 void LoadLanguage()
 {
     if (gLanguageLoaded) return;
     gLanguageLoaded = true;
-    const auto preferences = PreferencesPath();
+    const auto preferences = mod_folder::Path(L"RTX40MFG-UI.ini");
     wchar_t saved[64]{};
     if (!preferences.empty())
         GetPrivateProfileStringW(L"Overlay", L"Language", L"", saved, static_cast<DWORD>(std::size(saved)), preferences.c_str());
@@ -274,7 +278,7 @@ void LoadLanguage()
 void SelectLanguage(const char* setting)
 {
     l10n::Select(setting);
-    const auto preferences = PreferencesPath();
+    const auto preferences = mod_folder::Path(L"RTX40MFG-UI.ini");
     wchar_t value[64]{};
     gLanguageSaveFailed = preferences.empty()
         || !MultiByteToWideChar(CP_UTF8, 0, l10n::Selection().c_str(), -1, value, static_cast<int>(std::size(value)))
@@ -421,26 +425,39 @@ float Pill(const char* id, ImVec2 position, ImVec2 pivot, float scale, Content&&
     return bottom;
 }
 
-// Drawn every frame, with ReShade's window open or closed: the pinned FPS
-// readout, the DLSS 5 Compare divider and labels, and a short startup hint.
+// Pinned readings, DLSS 5 Compare and the startup hint also draw when
+// ReShade's window is closed.
 void OnReShadeOverlay(effect_runtime*)
 {
-    if (!single_module::OwnsBackend() || optiscaler_host::UiHidden() || !reshade_addon::BindImGuiContext()) return;
+    if (!single_module::OwnsBackend() || optiscaler_host::UiHidden()) return;
     InitializeUi();
-    if (!gFirstOverlayTick) gFirstOverlayTick = GetTickCount64();
+    const ULONGLONG now = GetTickCount64();
+    if (!gFirstOverlayTick) gFirstOverlayTick = now;
+    const bool startup = now - gFirstOverlayTick < 7000;
+    const bool fps = standalone_ui::PinnedFps();
+    const bool latency = standalone_ui::PinnedLatency();
+    const auto view = dlss5::LastCompare();
+    const bool compare = view.tick && view.split > 0.0f && now - view.tick <= 500;
+    if (!startup && !fps && !latency && !compare) return;
+    if (!reshade_addon::BindImGuiContext()) return;
     const float scale = ImGui::GetFontSize() / 13.0f;
     const float inset = 8.0f*scale, margin = 16.0f*scale;
     float pillTop = inset;
-    if (standalone_ui::PinnedFps())
+    if (fps)
     {
         const float bottom = Pill("##RTX40MFG pinned fps", ImVec2(inset, inset), ImVec2(0.0f, 0.0f), scale,
             [] { standalone_ui::DrawPinnedFps(); });
         pillTop = bottom + ImGui::GetStyle().ItemSpacing.y;
     }
+    if (latency)
+    {
+        const float bottom = Pill("##RTX40MFG pinned latency", ImVec2(inset, pillTop), ImVec2(0.0f, 0.0f), scale,
+            [] { standalone_ui::DrawPinnedLatency(); });
+        pillTop = bottom + ImGui::GetStyle().ItemSpacing.y;
+    }
     // DLSS 5 Compare as its last evaluation applied it, within the last half
     // second: the divider over the finished image and which side is which.
-    const auto view = dlss5::LastCompare();
-    if (view.tick && view.split > 0.0f && GetTickCount64() - view.tick <= 500)
+    if (compare)
     {
         const auto display = ImGui::GetIO().DisplaySize;
         if (!view.held)
@@ -463,7 +480,7 @@ void OnReShadeOverlay(effect_runtime*)
             [right] { ImGui::TextUnformatted(right); });
     }
     // Bottom left: ReShade's own splash and statistics use the top of the screen.
-    if (GetTickCount64() - gFirstOverlayTick < 7000)
+    if (startup)
     {
         ImGui::SetNextWindowPos(ImVec2(margin, ImGui::GetIO().DisplaySize.y - margin), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
         ImGui::SetNextWindowBgAlpha(0.85f);
