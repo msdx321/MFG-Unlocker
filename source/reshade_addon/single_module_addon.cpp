@@ -57,6 +57,7 @@ Attach AttachBackend(HINSTANCE instance, LPVOID reserved) noexcept
         if (optiscaler_host::DefaultUiMode() == optiscaler_host::UiMode::Hidden)
             single_module::Log(L"ForzaTech executable: RTXMFG's menu stays hidden beside OptiScaler unless optiScalerUi is \"shared\".");
     }
+    // Skip the proxy's RealPixels setup. Only the SceneFeed D3D11 bridge needs it.
     if (!MfgUnlockCoreEntry(instance, DLL_PROCESS_ATTACH, reserved))
     {
         gOwnsBackend = false;

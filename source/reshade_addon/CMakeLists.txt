@@ -43,7 +43,7 @@ endif()
 
 # single_module_addon.cpp repeats the backend half of single_module.cpp's DllMain. When an upstream merge changes
 # that file, compare the two, then record the new digest here (CRLF-normalized SHA-256 of single_module.cpp).
-set(MFG_REVIEWED_SINGLE_MODULE 0426E8E665BFE4F4B9EF78296167C4842F8EB253E151F9BC298A0B756B2B328A)
+set(MFG_REVIEWED_SINGLE_MODULE 92AE000F561FEAE3FFE25E07233106AD3742B8DFF29938294961C5A2E90B4957)
 file(READ "${MFG_NATIVE}/single_module.cpp" single_module_text)
 string(REPLACE "\r\n" "\n" single_module_text "${single_module_text}")
 string(SHA256 single_module_digest "${single_module_text}")

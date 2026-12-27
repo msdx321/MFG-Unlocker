@@ -51,7 +51,7 @@
 
 extern "C" __declspec(dllexport) const char* NAME = "MFG Unlocker";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
-    "Multi Frame Generation controls for DLSS Frame Generation (RTX 50/40/30/20), DLSS presets and DLSS 5.";
+    "Multi Frame Generation controls for DLSS Frame Generation (RTX 50/40/30/20), DLSS quality, presets and DLSS 5.";
 
 namespace
 {

@@ -52,8 +52,11 @@ settings into that folder on first use.
   V-Sync Off in the add-on.
 - **ReShade owns the swapchain.** XeMFG standalone and the live SceneFeed
   path for games without native DLSS require the proxy's swapchain handling.
-  Use the upstream proxy for those features. The add-on retains DLSS MFG,
-  DLSS presets, DLSS 5, the Reflex FPS limit and the Witcher 3 hair fix.
+  Use the upstream proxy for those features. In supported games with native
+  DLSS, [DLSS quality](docs/menu.md#dlss-quality) offers **Custom** for a
+  fixed render percentage and **Dynamic** for a target frame rate. The add-on
+  also retains DLSS MFG, DLSS presets, DLSS 5, the Reflex FPS limit and the
+  Witcher 3 hair fix.
 - **RTX 30 and RTX 20** DLSS Frame Generation needs upstream's embedded SM86
   kernel cache, a private build input. A build without it supports RTX 50 and
   RTX 40 only.
