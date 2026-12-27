@@ -17,15 +17,23 @@ PROGRAMS = {
         "GameCameraCS", "CoarseCS", "FlowCS", "StayCS", "LayerVoteCS", "LayerTakeCS", "LayerCostCS", "LayerPickCS",
     )],
     "camera": [("CameraCS", "main", "cs_5_0", ("/O3",))],
+    "movers": [(entry, entry, "cs_5_0", STRICT) for entry in (
+        "MoverPrepareCS", "MoverJudgeCS", "MoverSeekCS", "MoverSpreadCS", "MoverSettleCS", "MoverTakeCS", "MoverFillCS",
+        "MoverPickCS", "MoverTidyCS", "MoverApplyCS",
+    )],
     "depth": [
         ("DepthCS", "main", "cs_5_0", ("/O3", "/D", "READ_MS=0")),
         ("DepthMSCS", "main", "cs_5_0", ("/O3", "/D", "READ_MS=1")),
+        ("VectorsCS", "main", "cs_5_0", ("/O3", "/D", "VECTORS=1")),
     ],
     "layers": [
         ("CompareCS", "Compare", "cs_5_0", ()),
         ("ScreenVS", "ScreenVS", "vs_5_0", ()),
         ("CleanPS", "CleanPS", "ps_5_0", ()),
         ("RestorePS", "RestorePS", "ps_5_0", ()),
+        ("EnlargeVS", "EnlargeVS", "vs_5_0", ()),
+        ("EnlargePS", "EnlargePS", "ps_5_0", ()),
+        ("InterfacePS", "InterfacePS", "ps_5_0", ()),
     ],
     "seed": [("SeedCS", "Seed", "cs_5_0", ("/WX",))],
     "show": [
